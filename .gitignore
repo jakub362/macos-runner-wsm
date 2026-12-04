@@ -1,0 +1,34 @@
+# Proprietary Apple binaries, restore images, and VM disk images (NEVER commit)
+*.ipsw
+*.dmg
+*.img
+*.raw
+*.qcow2
+*.vmdk
+*.vdi
+*.im4p
+*.im4m
+*.plist.bak
+AVPBooter*
+iBoot*
+iBSS*
+iBEC*
+
+# Local VM instances & downloads
+vms/
+downloads/
+ipsw_cache/
+
+# Build outputs & third-party clones
+build/
+qemu/
+third_party/
+
+# Python & IDE
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.vscode/
+.idea/
+*.log
