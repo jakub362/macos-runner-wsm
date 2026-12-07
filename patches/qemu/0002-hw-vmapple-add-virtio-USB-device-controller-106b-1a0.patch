@@ -1,0 +1,421 @@
+From d1c2e19a57e37c24d61d88aeb5b4c6c76692107d Mon Sep 17 00:00:00 2001
+From: vmapple-builder <builder@local>
+Date: Fri, 4 Dec 2026 12:20:46 +0100
+Subject: [PATCH 2/2] hw/vmapple: add virtio USB device controller (106b:1a01)
+ and usb-port property
+
+---
+ hw/vmapple/Kconfig           |   4 +
+ hw/vmapple/meson.build       |   1 +
+ hw/vmapple/vmapple.c         |  35 +++++
+ hw/vmapple/vusb.c            | 276 +++++++++++++++++++++++++++++++++++
+ include/hw/vmapple/vmapple.h |   2 +
+ 5 files changed, 318 insertions(+)
+ create mode 100644 hw/vmapple/vusb.c
+
+diff --git a/hw/vmapple/Kconfig b/hw/vmapple/Kconfig
+index 9d2deab..d20cc9c 100644
+--- a/hw/vmapple/Kconfig
++++ b/hw/vmapple/Kconfig
+@@ -15,6 +15,9 @@ config VMAPPLE_RTC
+ config VMAPPLE_VIRTIO_BLK
+     bool
+ 
++config VMAPPLE_VIRTIO_USB
++    bool
++
+ config VMAPPLE
+     bool
+     depends on AARCH64
+@@ -35,3 +38,4 @@ config VMAPPLE
+     select VMAPPLE_CFG
+     select VMAPPLE_RTC
+     select VMAPPLE_VIRTIO_BLK
++    select VMAPPLE_VIRTIO_USB
+diff --git a/hw/vmapple/meson.build b/hw/vmapple/meson.build
+index 878b4c1..84b0cba 100644
+--- a/hw/vmapple/meson.build
++++ b/hw/vmapple/meson.build
+@@ -5,4 +5,5 @@ system_ss.add(when: 'CONFIG_VMAPPLE_BDIF', if_true: files('bdif.c'))
+ system_ss.add(when: 'CONFIG_VMAPPLE_CFG',  if_true: files('cfg.c'))
+ system_ss.add(when: 'CONFIG_VMAPPLE_RTC',  if_true: files('rtc.c'))
+ system_ss.add(when: 'CONFIG_VMAPPLE_VIRTIO_BLK',  if_true: files('virtio-blk.c'))
++system_ss.add(when: 'CONFIG_VMAPPLE_VIRTIO_USB',  if_true: files('vusb.c'))
+ specific_ss.add(when: 'CONFIG_VMAPPLE',     if_true: files('vmapple.c'))
+diff --git a/hw/vmapple/vmapple.c b/hw/vmapple/vmapple.c
+index fcb3e87..f0d469d 100644
+--- a/hw/vmapple/vmapple.c
++++ b/hw/vmapple/vmapple.c
+@@ -15,6 +15,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "chardev/char.h"
+ #include "qemu/bitops.h"
+ #include "qemu/datadir.h"
+ #include "qemu/error-report.h"
+@@ -74,6 +75,7 @@ struct VMAppleMachineState {
+     MemoryRegion ecam_alias;
+     uint64_t uuid;
+     char *tablet;
++    char *usb_port;
+ };
+ 
+ #define TYPE_VMAPPLE_MACHINE   MACHINE_TYPE_NAME("vmapple")
+@@ -470,6 +472,18 @@ static void create_pcie(VMAppleMachineState *vms)
+         usb_realize_and_unref(USB_DEVICE(qdev_new(vms->tablet)), usb_bus,
+                               &error_fatal);
+     }
++
++    if (vms->usb_port) {
++        Chardev *chr = qemu_chr_find(vms->usb_port);
++        if (!chr) {
++            error_report("vmapple: usb-port chardev '%s' not found",
++                         vms->usb_port);
++            exit(1);
++        }
++        dev = qdev_new(TYPE_VMAPPLE_VIRTIO_USB_PCI);
++        qdev_prop_set_chr(dev, "chardev", chr);
++        qdev_realize_and_unref(dev, BUS(vms->bus), &error_fatal);
++    }
+ }
+ 
+ static void vmapple_reset(void *opaque)
+@@ -731,6 +745,21 @@ static void vmapple_set_tablet(Object *obj, const char *value, Error **errp)
+     vms->tablet = g_strdup(value);
+ }
+ 
++static char *vmapple_get_usb_port(Object *obj, Error **errp)
++{
++    VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
++
++    return g_strdup(vms->usb_port);
++}
++
++static void vmapple_set_usb_port(Object *obj, const char *value, Error **errp)
++{
++    VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
++
++    g_free(vms->usb_port);
++    vms->usb_port = g_strdup(value);
++}
++
+ static void vmapple_machine_class_init(ObjectClass *oc, const void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(oc);
+@@ -760,6 +789,11 @@ static void vmapple_machine_class_init(ObjectClass *oc, const void *data)
+                                           "usb-vmapple-tablet (default), "
+                                           "or another USB device such as "
+                                           "usb-tablet");
++    object_class_property_add_str(oc, "usb-port", vmapple_get_usb_port,
++                                  vmapple_set_usb_port);
++    object_class_property_set_description(oc, "usb-port",
++                                          "Chardev ID for the restore USB "
++                                          "device controller (PCI 106b:1a01)");
+ }
+ 
+ static void vmapple_instance_init(Object *obj)
+@@ -783,6 +817,7 @@ static void vmapple_instance_finalize(Object *obj)
+     VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
+ 
+     g_free(vms->tablet);
++    g_free(vms->usb_port);
+ }
+ 
+ static const TypeInfo vmapple_machine_info = {
+diff --git a/hw/vmapple/vusb.c b/hw/vmapple/vusb.c
+new file mode 100644
+index 0000000..1e16220
+--- /dev/null
++++ b/hw/vmapple/vusb.c
+@@ -0,0 +1,276 @@
++/*
++ * VMApple VirtIO USB Device Controller (PCI 106b:1a01, class 0x0c03fe)
++ *
++ * Bridges the restore OS's virtual USB device controller to a host stream
++ * chardev configured via `-M vmapple,usb-port=<chardev>`.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "chardev/char-fe.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/pci/pci.h"
++#include "hw/virtio/virtio.h"
++#include "hw/virtio/virtio-pci.h"
++#include "hw/vmapple/vmapple.h"
++#include "qapi/error.h"
++#include "qemu/iov.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "standard-headers/linux/virtio_ids.h"
++
++#define TYPE_VMAPPLE_VIRTIO_USB "vmapple-virtio-usb"
++OBJECT_DECLARE_SIMPLE_TYPE(VMAppleVirtIOUSB, VMAPPLE_VIRTIO_USB)
++
++#define PCI_DEVICE_ID_APPLE_VIRTIO_USB 0x1a01
++#define VMAPPLE_VIRTIO_USB_QUEUE_SIZE  128
++#define VMAPPLE_VIRTIO_USB_RX_BUF_MAX  65536
++
++struct VMAppleVirtIOUSB {
++    VirtIODevice parent_obj;
++
++    VirtQueue *rx_vq;
++    VirtQueue *tx_vq;
++    CharFrontend chr;
++    bool connected;
++};
++
++static uint64_t vmapple_virtio_usb_get_features(VirtIODevice *vdev,
++                                                uint64_t features,
++                                                Error **errp)
++{
++    return features;
++}
++
++static void vmapple_virtio_usb_handle_tx(VirtIODevice *vdev, VirtQueue *vq)
++{
++    VMAppleVirtIOUSB *s = VMAPPLE_VIRTIO_USB(vdev);
++    VirtQueueElement *elem;
++    uint8_t buf[VMAPPLE_VIRTIO_USB_RX_BUF_MAX];
++
++    while ((elem = virtqueue_pop(vq, sizeof(VirtQueueElement))) != NULL) {
++        size_t len = iov_size(elem->out_sg, elem->out_num);
++        if (len > 0 && qemu_chr_fe_backend_connected(&s->chr)) {
++            size_t offset = 0;
++            while (offset < len) {
++                size_t chunk = MIN(sizeof(buf), len - offset);
++                size_t copied = iov_to_buf(elem->out_sg, elem->out_num,
++                                           offset, buf, chunk);
++                if (copied == 0) {
++                    break;
++                }
++                qemu_chr_fe_write_all(&s->chr, buf, copied);
++                offset += copied;
++            }
++        }
++        virtqueue_push(vq, elem, 0);
++        g_free(elem);
++    }
++    virtio_notify(vdev, vq);
++}
++
++static void vmapple_virtio_usb_handle_rx(VirtIODevice *vdev, VirtQueue *vq)
++{
++    VMAppleVirtIOUSB *s = VMAPPLE_VIRTIO_USB(vdev);
++    qemu_chr_fe_accept_input(&s->chr);
++}
++
++static int vmapple_virtio_usb_chr_can_read(void *opaque)
++{
++    VMAppleVirtIOUSB *s = VMAPPLE_VIRTIO_USB(opaque);
++    VirtIODevice *vdev = VIRTIO_DEVICE(s);
++
++    if (!s->rx_vq || !virtio_queue_ready(s->rx_vq) ||
++        !(vdev->status & VIRTIO_CONFIG_S_DRIVER_OK)) {
++        return 0;
++    }
++    if (virtio_queue_empty(s->rx_vq)) {
++        return 0;
++    }
++    return VMAPPLE_VIRTIO_USB_RX_BUF_MAX;
++}
++
++static void vmapple_virtio_usb_chr_read(void *opaque, const uint8_t *buf,
++                                        int size)
++{
++    VMAppleVirtIOUSB *s = VMAPPLE_VIRTIO_USB(opaque);
++    VirtIODevice *vdev = VIRTIO_DEVICE(s);
++    VirtQueueElement *elem;
++    size_t written;
++
++    if (!s->rx_vq || size <= 0) {
++        return;
++    }
++    elem = virtqueue_pop(s->rx_vq, sizeof(VirtQueueElement));
++    if (!elem) {
++        return;
++    }
++    written = iov_from_buf(elem->in_sg, elem->in_num, 0, buf, size);
++    virtqueue_push(s->rx_vq, elem, written);
++    g_free(elem);
++    virtio_notify(vdev, s->rx_vq);
++}
++
++static void vmapple_virtio_usb_chr_event(void *opaque, QEMUChrEvent event)
++{
++    VMAppleVirtIOUSB *s = VMAPPLE_VIRTIO_USB(opaque);
++
++    switch (event) {
++    case CHR_EVENT_OPENED:
++        s->connected = true;
++        qemu_chr_fe_accept_input(&s->chr);
++        break;
++    case CHR_EVENT_CLOSED:
++        s->connected = false;
++        break;
++    default:
++        break;
++    }
++}
++
++static void vmapple_virtio_usb_realize(DeviceState *dev, Error **errp)
++{
++    VirtIODevice *vdev = VIRTIO_DEVICE(dev);
++    VMAppleVirtIOUSB *s = VMAPPLE_VIRTIO_USB(dev);
++
++    virtio_init(vdev, VIRTIO_ID_CONSOLE, 0);
++    s->rx_vq = virtio_add_queue(vdev, VMAPPLE_VIRTIO_USB_QUEUE_SIZE,
++                                vmapple_virtio_usb_handle_rx);
++    s->tx_vq = virtio_add_queue(vdev, VMAPPLE_VIRTIO_USB_QUEUE_SIZE,
++                                vmapple_virtio_usb_handle_tx);
++
++    if (qemu_chr_fe_backend_connected(&s->chr)) {
++        qemu_chr_fe_set_handlers(&s->chr,
++                                 vmapple_virtio_usb_chr_can_read,
++                                 vmapple_virtio_usb_chr_read,
++                                 vmapple_virtio_usb_chr_event,
++                                 NULL, s, NULL, true);
++    }
++}
++
++static void vmapple_virtio_usb_unrealize(DeviceState *dev)
++{
++    VirtIODevice *vdev = VIRTIO_DEVICE(dev);
++    VMAppleVirtIOUSB *s = VMAPPLE_VIRTIO_USB(dev);
++
++    qemu_chr_fe_set_handlers(&s->chr, NULL, NULL, NULL, NULL, NULL, NULL,
++                             false);
++    virtio_del_queue(vdev, 0);
++    virtio_del_queue(vdev, 1);
++    virtio_cleanup(vdev);
++}
++
++static const Property vmapple_virtio_usb_properties[] = {
++    DEFINE_PROP_CHR("chardev", VMAppleVirtIOUSB, chr),
++};
++
++static void vmapple_virtio_usb_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    VirtioDeviceClass *vdc = VIRTIO_DEVICE_CLASS(klass);
++
++    device_class_set_props(dc, vmapple_virtio_usb_properties);
++    set_bit(DEVICE_CATEGORY_USB, dc->categories);
++    vdc->realize = vmapple_virtio_usb_realize;
++    vdc->unrealize = vmapple_virtio_usb_unrealize;
++    vdc->get_features = vmapple_virtio_usb_get_features;
++}
++
++static const TypeInfo vmapple_virtio_usb_info = {
++    .name          = TYPE_VMAPPLE_VIRTIO_USB,
++    .parent        = TYPE_VIRTIO_DEVICE,
++    .instance_size = sizeof(VMAppleVirtIOUSB),
++    .class_init    = vmapple_virtio_usb_class_init,
++};
++
++/* PCI wrapper: vmapple-virtio-usb-pci */
++
++OBJECT_DECLARE_SIMPLE_TYPE(VMAppleVirtIOUSBPCI, VMAPPLE_VIRTIO_USB_PCI)
++
++struct VMAppleVirtIOUSBPCI {
++    VirtIOPCIProxy parent_obj;
++
++    VMAppleVirtIOUSB vdev;
++};
++
++static const Property vmapple_virtio_usb_pci_properties[] = {
++    DEFINE_PROP_BIT("ioeventfd", VirtIOPCIProxy, flags,
++                    VIRTIO_PCI_FLAG_USE_IOEVENTFD_BIT, true),
++    DEFINE_PROP_UINT32("vectors", VirtIOPCIProxy, nvectors, 3),
++};
++
++static void vmapple_virtio_usb_pci_realize(VirtIOPCIProxy *vpci_dev,
++                                           Error **errp)
++{
++    ERRP_GUARD();
++    VMAppleVirtIOUSBPCI *dev = VMAPPLE_VIRTIO_USB_PCI(vpci_dev);
++    DeviceState *vdev = DEVICE(&dev->vdev);
++    uint8_t capabilities[PCI_CONFIG_SPACE_SIZE] = { 0 };
++    uint8_t *config = vpci_dev->pci_dev.config;
++    int offset;
++    int previous = PCI_CAPABILITY_LIST;
++
++    if (!qdev_realize(vdev, BUS(&vpci_dev->bus), errp)) {
++        return;
++    }
++
++    pci_config_set_vendor_id(config, PCI_VENDOR_ID_APPLE);
++    pci_config_set_device_id(config, PCI_DEVICE_ID_APPLE_VIRTIO_USB);
++    pci_config_set_class(config, PCI_CLASS_SERIAL_USB);
++    pci_config_set_prog_interface(config, 0xfe);
++
++    /* Keep PCI capabilities in ascending order for macOS 27's virtio transport */
++    for (offset = config[PCI_CAPABILITY_LIST]; offset;
++         offset = config[offset + PCI_CAP_LIST_NEXT]) {
++        capabilities[offset] = 1;
++    }
++    for (offset = PCI_CONFIG_HEADER_SIZE; offset < PCI_CONFIG_SPACE_SIZE;
++         offset++) {
++        if (capabilities[offset]) {
++            config[previous] = offset;
++            previous = offset + PCI_CAP_LIST_NEXT;
++        }
++    }
++    config[previous] = 0;
++}
++
++static void vmapple_virtio_usb_pci_class_init(ObjectClass *klass,
++                                              const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    VirtioPCIClass *k = VIRTIO_PCI_CLASS(klass);
++    PCIDeviceClass *pcidev_k = PCI_DEVICE_CLASS(klass);
++
++    set_bit(DEVICE_CATEGORY_USB, dc->categories);
++    device_class_set_props(dc, vmapple_virtio_usb_pci_properties);
++    k->realize = vmapple_virtio_usb_pci_realize;
++    pcidev_k->vendor_id = PCI_VENDOR_ID_APPLE;
++    pcidev_k->device_id = PCI_DEVICE_ID_APPLE_VIRTIO_USB;
++    pcidev_k->revision = VIRTIO_PCI_ABI_VERSION;
++    pcidev_k->class_id = PCI_CLASS_SERIAL_USB;
++}
++
++static void vmapple_virtio_usb_pci_instance_init(Object *obj)
++{
++    VMAppleVirtIOUSBPCI *dev = VMAPPLE_VIRTIO_USB_PCI(obj);
++
++    virtio_instance_init_common(obj, &dev->vdev, sizeof(dev->vdev),
++                                TYPE_VMAPPLE_VIRTIO_USB);
++}
++
++static const VirtioPCIDeviceTypeInfo vmapple_virtio_usb_pci_info = {
++    .generic_name  = TYPE_VMAPPLE_VIRTIO_USB_PCI,
++    .instance_size = sizeof(VMAppleVirtIOUSBPCI),
++    .instance_init = vmapple_virtio_usb_pci_instance_init,
++    .class_init    = vmapple_virtio_usb_pci_class_init,
++};
++
++static void vmapple_virtio_usb_register_types(void)
++{
++    type_register_static(&vmapple_virtio_usb_info);
++    virtio_pci_types_register(&vmapple_virtio_usb_pci_info);
++}
++
++type_init(vmapple_virtio_usb_register_types)
+diff --git a/include/hw/vmapple/vmapple.h b/include/hw/vmapple/vmapple.h
+index 21c4587..f8bc38c 100644
+--- a/include/hw/vmapple/vmapple.h
++++ b/include/hw/vmapple/vmapple.h
+@@ -22,4 +22,6 @@
+ 
+ #define TYPE_VMAPPLE_VIRTIO_BLK_PCI "vmapple-virtio-blk-pci"
+ 
++#define TYPE_VMAPPLE_VIRTIO_USB_PCI "vmapple-virtio-usb-pci"
++
+ #endif /* HW_VMAPPLE_VMAPPLE_H */
+-- 
+2.56.0.windows.3
+

@@ -1,0 +1,46 @@
+From a8470d3be3fe01e3bbfa69930a236e71139fe06d Mon Sep 17 00:00:00 2001
+From: vmapple-builder <builder@local>
+Date: Thu, 3 Dec 2026 19:01:54 +0100
+Subject: [PATCH 1/2] scripts: allow symlink-install-tree.py fallback on
+ Windows without Developer Mode
+
+---
+ scripts/symlink-install-tree.py | 18 ++++++++++++------
+ 1 file changed, 12 insertions(+), 6 deletions(-)
+
+diff --git a/scripts/symlink-install-tree.py b/scripts/symlink-install-tree.py
+index b725638..d364414 100644
+--- a/scripts/symlink-install-tree.py
++++ b/scripts/symlink-install-tree.py
+@@ -5,6 +5,7 @@
+ import json
+ import os
+ import shlex
++import shutil
+ import subprocess
+ import sys
+ 
+@@ -28,9 +29,14 @@ def destdir_join(d1: str, d2: str) -> str:
+     try:
+         os.symlink(source, bundle_dest)
+     except BaseException as e:
+-        if not isinstance(e, OSError) or e.errno != errno.EEXIST:
+-            if os.name == 'nt':
+-                print('Please enable Developer Mode to support soft link '
+-                      'without Administrator permission')
+-            print(f'error making symbolic link {dest}', file=sys.stderr)
+-            raise e
++        if isinstance(e, OSError) and e.errno == errno.EEXIST:
++            continue
++        if os.name == 'nt' and isinstance(e, OSError) and getattr(e, 'winerror', None) == 1314:
++            if os.path.isfile(source) and not os.path.exists(bundle_dest):
++                shutil.copy2(source, bundle_dest)
++            continue
++        if os.name == 'nt':
++            print('Please enable Developer Mode to support soft link '
++                  'without Administrator permission')
++        print(f'error making symbolic link {dest}', file=sys.stderr)
++        raise e
+-- 
+2.56.0.windows.3
+
