@@ -3,15 +3,37 @@
 from __future__ import annotations
 
 from collections import deque
+import json
+import os
 from pathlib import Path
+import socket
 import subprocess
 import threading
-from typing import Callable
+from typing import Any, Callable
 
 from .config import HostPaths, VMConfig, VMStore
 
 
 LogCallback = Callable[[str, str], None]  # (stream: "serial" | "qemu", line: str)
+VVFAT_MAX_BYTES = 400 * 1024 * 1024  # Safe threshold below QEMU VVFAT ~504 MiB FAT16 ceiling
+
+
+def dir_size_within_limit(folder: Path, limit_bytes: int = VVFAT_MAX_BYTES) -> bool:
+    """Return True if folder exists and recursive regular file size is <= limit_bytes."""
+    if not folder.is_dir():
+        return False
+    total = 0
+    for root, _dirs, files in os.walk(folder, followlinks=False):
+        for fname in files:
+            fpath = Path(root) / fname
+            try:
+                if not fpath.is_symlink():
+                    total += fpath.stat().st_size
+            except OSError:
+                continue
+            if total > limit_bytes:
+                return False
+    return True
 
 
 def build_normal_boot_cmd(
@@ -19,6 +41,7 @@ def build_normal_boot_cmd(
     store: VMStore,
     paths: HostPaths | None = None,
     headless: bool = False,
+    enable_qmp: bool = True,
 ) -> list[str]:
     """Build the QEMU command line for a normal Ambrosia + reims-vgpu macOS boot."""
     p = paths or HostPaths()
@@ -46,6 +69,18 @@ def build_normal_boot_cmd(
         "-display", "none",
         "-monitor", "none",
     ]
+
+    if enable_qmp and cfg.qmp_port > 0:
+        cmd.extend(["-qmp", f"tcp:127.0.0.1:{cfg.qmp_port},server=on,wait=off"])
+
+    if cfg.mount_vvfat and cfg.shared_folder:
+        shared = Path(cfg.shared_folder)
+        if "," not in str(shared) and dir_size_within_limit(shared, VVFAT_MAX_BYTES):
+            shared_posix = str(shared).replace("\\", "/")
+            cmd.extend([
+                "-drive", f"file=fat:rw:{shared_posix},if=none,id=winshare,format=raw",
+                "-device", "usb-storage,drive=winshare",
+            ])
 
     if cfg.use_reims_gpu:
         cmd.extend(["-device", f"reims-graphics-pci,resolution={cfg.resolution}"])
@@ -216,3 +251,84 @@ class QemuProcess:
             + qemu_txt
             + "\n"
         )
+
+
+class QmpClient:
+    """Short-lived QMP TCP client for QEMU lifecycle control (pause, resume, screendump)."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 14444, timeout: float = 1.5):
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+
+    @staticmethod
+    def _read_json_response(fh) -> dict[str, Any]:
+        while True:
+            raw = fh.readline()
+            if not raw:
+                raise RuntimeError("QMP connection closed before response")
+            msg = json.loads(raw.decode("utf-8"))
+            if "event" in msg:
+                continue
+            return msg
+
+    def execute(self, command: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        with socket.create_connection((self.host, self.port), timeout=self.timeout) as sock:
+            sock.settimeout(self.timeout)
+            rf = sock.makefile("rb")
+            try:
+                # 1. Read greeting
+                greeting = self._read_json_response(rf)
+                if "QMP" not in greeting:
+                    raise RuntimeError(f"Unexpected QMP greeting: {greeting}")
+
+                # 2. Enter command mode
+                sock.sendall(b'{"execute":"qmp_capabilities"}\n')
+                cap_resp = self._read_json_response(rf)
+                if "error" in cap_resp:
+                    raise RuntimeError(f"qmp_capabilities error: {cap_resp['error']}")
+
+                # 3. Execute requested command
+                payload: dict[str, Any] = {"execute": command}
+                if arguments is not None:
+                    payload["arguments"] = arguments
+                sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+                return self._read_json_response(rf)
+            finally:
+                rf.close()
+
+    def query_status(self) -> str:
+        try:
+            resp = self.execute("query-status")
+            ret = resp.get("return")
+            if isinstance(ret, dict):
+                return str(ret.get("status", "unknown"))
+            return "unknown"
+        except (OSError, ValueError, RuntimeError):
+            return "disconnected"
+
+    def pause(self) -> bool:
+        try:
+            return "return" in self.execute("stop")
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    def resume(self) -> bool:
+        try:
+            return "return" in self.execute("cont")
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    def powerdown(self) -> bool:
+        try:
+            return "return" in self.execute("system_powerdown")
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    def screendump(self, out_ppm_path: Path) -> bool:
+        try:
+            out_ppm_path.parent.mkdir(parents=True, exist_ok=True)
+            resp = self.execute("screendump", {"filename": str(out_ppm_path)})
+            return "return" in resp and out_ppm_path.is_file()
+        except (OSError, ValueError, RuntimeError):
+            return False

@@ -163,10 +163,31 @@ class VMConfig:
     installed: bool = False
     use_reims_gpu: bool = True
     extra_args: list[str] = field(default_factory=list)
+    # Dual-mode & WSM Integrated Subsystem options
+    mode: str = "classic"  # "classic" or "wsm"
+    qmp_port: int = 14444
+    share_port: int = 18080
+    guest_user: str = "macos"
+    shared_folder: str = ""
+    mount_vvfat: bool = False
+    clipboard_sync: bool = True
+    idle_pause_minutes: int = 0
+    wsm_headless: bool = False
+    pinned_apps: list[str] = field(
+        default_factory=lambda: [
+            "Safari",
+            "Terminal",
+            "Finder",
+            "System Settings",
+            "Activity Monitor",
+        ]
+    )
 
     def __post_init__(self) -> None:
         if self.ram_mb < 2048:
             self.ram_mb = 2048
+        if self.mode not in ("classic", "wsm"):
+            self.mode = "classic"
 
     @property
     def ecid_int(self) -> int:
@@ -178,6 +199,10 @@ class VMConfig:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "VMConfig":
         valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        if valid.get("pinned_apps") is None:
+            valid.pop("pinned_apps", None)
+        if valid.get("extra_args") is None:
+            valid.pop("extra_args", None)
         return cls(**valid)
 
 
