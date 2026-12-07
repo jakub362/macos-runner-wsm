@@ -75,6 +75,9 @@ class TestMilestone2Backend(unittest.TestCase):
     def test_01_components_healthy(self) -> None:
         statuses = check_components(self.paths)
         for name, st in statuses.items():
+            if name == "WHPX":
+                self.assertIn("HypervisorPresent=", st.detail)
+                continue
             self.assertTrue(st.ok, f"Component {name} unhealthy: {st.detail}")
 
     def test_02_qemu_exposes_usb_port_and_device(self) -> None:

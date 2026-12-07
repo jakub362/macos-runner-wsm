@@ -1,11 +1,12 @@
-"""Dual-Mode Windows MainWindow: Mode 1 (Classic VM Dashboard) & Mode 2 (WSM Subsystem)."""
+"""Dual-Engine Dual-Mode Windows MainWindow: Mode 1 (Classic VM) & Mode 2 (WSM Subsystem)."""
 
 from __future__ import annotations
 
 from pathlib import Path
+import shlex
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction, QCloseEvent
+from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QListWidget,
     QListWidgetItem,
@@ -30,16 +32,28 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from vm_manager.config import HostPaths, VMConfig, VMStore, check_components
+from vm_manager.config import HostPaths, VMConfig, VMStore, check_components, find_app_icon
+from vm_manager.runner import build_normal_boot_cmd, resolve_x86_accel
 from .console_panel import ConsolePanel
+from .settings_dialog import HostToolsDialog, VmSettingsDialog
 from .theme import DARK_STYLESHEET
 from .wizard import CreateVmWizard
-from .workers import DfuRestoreWorker, QemuSessionController
+from .workers import DfuRestoreWorker, QemuSessionController, X86SetupWorker
 from .wsm_panel import WsmSubsystemPanel
 
 
+BADGE_DISPLAY_NAMES = {
+    "QEMU-x86_64": "x86_64",
+    "QEMU": "QEMU",
+    "WHPX": "WHPX",
+    "Ambrosia": "Ambrosia",
+    "reims-vgpu": "reims-vgpu",
+    "idevicerestore": "idevicerestore",
+}
+
+
 class MainWindow(QMainWindow):
-    """Main dark-mode desktop window supporting Classic VM Mode and WSM Subsystem Mode."""
+    """Main dark-mode desktop window supporting both engines (x86_64 WHPX + ARM64) and both modes."""
 
     def __init__(
         self,
@@ -53,11 +67,15 @@ class MainWindow(QMainWindow):
         self.store = store or VMStore(self.paths)
         self.session = QemuSessionController(self)
         self._restore_worker: DfuRestoreWorker | None = None
+        self._x86_worker: X86SetupWorker | None = None
         self._status_badges: dict[str, QLabel] = {}
         self._tray: QSystemTrayIcon | None = None
 
-        self.setWindowTitle("Mac-Free ARM64 macOS Runner & WSM (QEMU vmapple + TCG)")
-        self.resize(1220, 820)
+        self.setWindowTitle("MacOS Runner & WSM (x86_64 WHPX + ARM64 vmapple)")
+        icon = self._load_app_icon()
+        if not icon.isNull():
+            self.setWindowIcon(icon)
+        self.resize(1340, 840)
         self.setStyleSheet(DARK_STYLESHEET)
 
         self._build_ui()
@@ -67,6 +85,14 @@ class MainWindow(QMainWindow):
         if enable_tray:
             self._init_tray()
 
+    def _load_app_icon(self) -> QIcon:
+        ico_path = find_app_icon()
+        if ico_path is not None:
+            ico = QIcon(str(ico_path))
+            if not ico.isNull():
+                return ico
+        return self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+
     def _build_ui(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
@@ -74,19 +100,20 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(10)
 
-        # Header Bar: Title + 4 Component Status Badges + Mode Switcher
+        # Header Bar: Title + 6 Component Badges + Tools + Mode Switcher
         header = QFrame()
         header.setObjectName("HeaderBar")
         h_lay = QHBoxLayout(header)
         h_lay.setContentsMargins(12, 10, 12, 10)
-        h_lay.setSpacing(8)
+        h_lay.setSpacing(6)
 
-        title = QLabel("ARM64 macOS Runner")
+        title = QLabel("MacOS Runner & WSM")
         title.setObjectName("TitleLabel")
         h_lay.addWidget(title)
 
-        for comp_name in ("QEMU", "Ambrosia", "reims-vgpu", "idevicerestore"):
-            badge = QLabel(f"{comp_name}: ...")
+        for comp_name in ("QEMU-x86_64", "QEMU", "WHPX", "Ambrosia", "reims-vgpu", "idevicerestore"):
+            short = BADGE_DISPLAY_NAMES.get(comp_name, comp_name)
+            badge = QLabel(f"{short}: ...")
             badge.setProperty("status", "warn")
             self._status_badges[comp_name] = badge
             h_lay.addWidget(badge)
@@ -95,18 +122,22 @@ class MainWindow(QMainWindow):
         self.recheck_btn.clicked.connect(self.refresh_health_badges)
         h_lay.addWidget(self.recheck_btn)
 
+        self.host_tools_btn = QPushButton("Host & Tools...")
+        self.host_tools_btn.clicked.connect(self.open_host_tools_dialog)
+        h_lay.addWidget(self.host_tools_btn)
+
         h_lay.addStretch()
 
         # Dual-Mode Segmented Switcher
         self.mode_group = QButtonGroup(self)
         self.mode_group.setExclusive(True)
 
-        self.classic_mode_btn = QPushButton("Mode 1: Classic VM (Backend Only)")
+        self.classic_mode_btn = QPushButton("Mode 1: Classic VM")
         self.classic_mode_btn.setObjectName("ModeSwitchBtn")
         self.classic_mode_btn.setCheckable(True)
         self.classic_mode_btn.setChecked(True)
 
-        self.wsm_mode_btn = QPushButton("Mode 2: WSM Integrated Subsystem")
+        self.wsm_mode_btn = QPushButton("Mode 2: WSM Subsystem")
         self.wsm_mode_btn.setObjectName("ModeSwitchWsmBtn")
         self.wsm_mode_btn.setCheckable(True)
 
@@ -126,11 +157,10 @@ class MainWindow(QMainWindow):
         # Body Splitter: Left Sidebar (VMs) | Right Area (Mode Stack + Live Console)
         h_split = QSplitter(Qt.Orientation.Horizontal)
 
-        # Sidebar
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setMinimumWidth(240)
-        sidebar.setMaximumWidth(310)
+        sidebar.setMinimumWidth(250)
+        sidebar.setMaximumWidth(330)
         sb_lay = QVBoxLayout(sidebar)
         sb_lay.setContentsMargins(10, 10, 10, 10)
         sb_lay.setSpacing(8)
@@ -154,7 +184,6 @@ class MainWindow(QMainWindow):
 
         # Right Vertical Splitter: Mode Pages (top) + Live Console (bottom)
         self.right_split = QSplitter(Qt.Orientation.Vertical)
-
         self.mode_stack = QStackedWidget()
 
         # Page 0: Mode 1 — Classic VM Dashboard
@@ -174,6 +203,10 @@ class MainWindow(QMainWindow):
         self.classic_vm_title.setObjectName("TitleLabel")
         hdr_row.addWidget(self.classic_vm_title)
 
+        self.classic_engine_pill = QLabel("Engine: —")
+        self.classic_engine_pill.setProperty("status", "accent")
+        hdr_row.addWidget(self.classic_engine_pill)
+
         self.classic_state_pill = QLabel("Stopped")
         self.classic_state_pill.setProperty("status", "warn")
         hdr_row.addWidget(self.classic_state_pill)
@@ -191,15 +224,15 @@ class MainWindow(QMainWindow):
         self.classic_res_combo.addItems(["1280x720", "1600x900", "1920x1080", "2560x1440"])
         self.classic_res_combo.currentTextChanged.connect(self._on_classic_res_changed)
 
-        info_form.addRow("Machine ECID:", self.lbl_ecid)
+        info_form.addRow("Machine ECID / MAC:", self.lbl_ecid)
         info_form.addRow("macOS Release:", self.lbl_macos)
         info_form.addRow("Virtual Hardware:", self.lbl_hw)
-        info_form.addRow("Disk Status:", self.lbl_disk)
+        info_form.addRow("Storage & Firmware:", self.lbl_disk)
         info_form.addRow("SSH / QMP / USB:", self.lbl_ports)
         info_form.addRow("Display Resolution:", self.classic_res_combo)
         vc_lay.addLayout(info_form)
 
-        # Primary VM Dashboard Action Buttons
+        # Common VM Lifecycle Actions
         actions = QHBoxLayout()
         actions.setSpacing(8)
 
@@ -214,17 +247,37 @@ class MainWindow(QMainWindow):
         self.stop_vm_btn.setObjectName("DangerBtn")
         actions.addWidget(self.stop_vm_btn)
 
-        self.boot_dfu_btn = QPushButton("Boot to DFU")
-        self.boot_dfu_btn.setObjectName("PrimaryBtn")
-        actions.addWidget(self.boot_dfu_btn)
+        self.settings_btn = QPushButton("Settings...")
+        actions.addWidget(self.settings_btn)
 
-        self.restore_vm_btn = QPushButton("Install macOS (DFU)...")
-        actions.addWidget(self.restore_vm_btn)
+        self.copy_cmd_btn = QPushButton("Copy QEMU Cmd")
+        actions.addWidget(self.copy_cmd_btn)
         actions.addStretch()
-
         vc_lay.addLayout(actions)
 
-        # Inline DFU progress bar (when restoring an existing blank VM from dashboard)
+        # Engine-specific Provisioning / Restore Row
+        engine_actions = QHBoxLayout()
+        engine_actions.setSpacing(8)
+
+        self.x86_installer_btn = QPushButton("Attach / Download Recovery...")
+        self.x86_installer_btn.setObjectName("PrimaryBtn")
+        engine_actions.addWidget(self.x86_installer_btn)
+
+        self.eject_inst_btn = QPushButton("Eject Installer")
+        engine_actions.addWidget(self.eject_inst_btn)
+
+        self.rebuild_oc_btn = QPushButton("Rebuild OpenCore")
+        engine_actions.addWidget(self.rebuild_oc_btn)
+
+        self.boot_dfu_btn = QPushButton("Boot to DFU")
+        self.boot_dfu_btn.setObjectName("PrimaryBtn")
+        engine_actions.addWidget(self.boot_dfu_btn)
+
+        self.restore_vm_btn = QPushButton("Install macOS (DFU)...")
+        engine_actions.addWidget(self.restore_vm_btn)
+        engine_actions.addStretch()
+        vc_lay.addLayout(engine_actions)
+
         self.inline_progress = QProgressBar()
         self.inline_progress.setVisible(False)
         vc_lay.addWidget(self.inline_progress)
@@ -263,6 +316,12 @@ class MainWindow(QMainWindow):
         self.start_vm_btn.clicked.connect(lambda: self.start_selected_vm(dfu=False, headless=False))
         self.stop_vm_btn.clicked.connect(self.stop_active_vm)
         self.pause_vm_btn.clicked.connect(self._toggle_pause)
+        self.settings_btn.clicked.connect(self.open_settings_dialog)
+        self.copy_cmd_btn.clicked.connect(self.copy_qemu_cmd)
+
+        self.x86_installer_btn.clicked.connect(self.attach_or_download_x86_recovery)
+        self.eject_inst_btn.clicked.connect(self.eject_x86_installer)
+        self.rebuild_oc_btn.clicked.connect(self.rebuild_x86_opencore)
         self.boot_dfu_btn.clicked.connect(lambda: self.start_selected_vm(dfu=True, headless=False))
         self.restore_vm_btn.clicked.connect(self.restore_selected_vm)
 
@@ -280,9 +339,8 @@ class MainWindow(QMainWindow):
     def _init_tray(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
-        icon = self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
-        tray = QSystemTrayIcon(icon, self)
-        tray.setToolTip("ARM64 macOS Runner & WSM")
+        tray = QSystemTrayIcon(self._load_app_icon(), self)
+        tray.setToolTip("MacOS Runner & WSM")
 
         menu = QMenu(self)
         act_show = QAction("Open Dashboard", self)
@@ -323,6 +381,10 @@ class MainWindow(QMainWindow):
         self.console_panel.setVisible(visible)
         self.toggle_console_btn.setText("Hide Console" if visible else "Show Console")
 
+    def open_host_tools_dialog(self) -> None:
+        dlg = HostToolsDialog(paths=self.paths, parent=self)
+        dlg.exec()
+
     def refresh_health_badges(self) -> dict[str, bool]:
         statuses = check_components(self.paths)
         results: dict[str, bool] = {}
@@ -331,9 +393,14 @@ class MainWindow(QMainWindow):
             if st is None:
                 continue
             results[name] = st.ok
-            badge.setText(f"{name}: {'OK' if st.ok else 'MISSING'}")
+            short = BADGE_DISPLAY_NAMES.get(name, name)
+            if name == "WHPX":
+                badge.setText("WHPX: ON" if st.ok else "WHPX: OFF (TCG)")
+                badge.setProperty("status", "ok" if st.ok else "warn")
+            else:
+                badge.setText(f"{short}: {'OK' if st.ok else 'MISSING'}")
+                badge.setProperty("status", "ok" if st.ok else "fail")
             badge.setToolTip(f"{st.detail}\nPath: {st.path}")
-            badge.setProperty("status", "ok" if st.ok else "fail")
             badge.style().unpolish(badge)
             badge.style().polish(badge)
         return results
@@ -374,8 +441,13 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _format_vm_item(vm: VMConfig) -> str:
         mode_tag = "WSM" if vm.mode == "wsm" else "VM"
-        state = "Installed" if vm.installed else "Blank"
-        return f"{vm.name}  [{mode_tag}]\nmacOS {vm.macos_version} • {vm.ram_mb} MB • {state}"
+        if vm.arch == "x86_64":
+            eff = resolve_x86_accel(vm).upper()
+            arch_tag = f"x86_64 {eff}"
+        else:
+            arch_tag = "ARM64 TCG"
+        state = "Ready" if (vm.installed or vm.arch == "x86_64") else "Blank"
+        return f"{vm.name}  [{arch_tag} • {mode_tag}]\nmacOS {vm.macos_version} • {vm.ram_mb} MB • {state}"
 
     def selected_vm(self) -> VMConfig | None:
         item = self.vm_list.currentItem()
@@ -396,26 +468,59 @@ class MainWindow(QMainWindow):
 
         if cfg is None:
             self.classic_vm_title.setText("No VM Selected — Click '+ New macOS VM'")
+            self.classic_engine_pill.setText("Engine: —")
+            self.classic_engine_pill.setProperty("status", "warn")
+            self.classic_engine_pill.style().unpolish(self.classic_engine_pill)
+            self.classic_engine_pill.style().polish(self.classic_engine_pill)
             for lbl in (self.lbl_ecid, self.lbl_macos, self.lbl_hw, self.lbl_disk, self.lbl_ports):
                 lbl.setText("—")
             self._update_classic_buttons(None)
             return
 
         self.classic_vm_title.setText(cfg.name)
-        self.lbl_ecid.setText(cfg.ecid)
+        if cfg.arch == "x86_64":
+            eff = resolve_x86_accel(cfg).upper()
+            self.classic_engine_pill.setText(f"Engine: x86_64 {eff}")
+            self.classic_engine_pill.setProperty("status", "ok" if eff == "WHPX" else "accent")
+            self.lbl_ecid.setText(f"{cfg.ecid} (MAC {cfg.mac_address or 'auto'})")
+            self.lbl_hw.setText(
+                f"x86_64 q35 ({eff}) • {cfg.cpus} vCPU • {cfg.ram_mb} MB RAM • "
+                f"{cfg.graphics} • {cfg.disk_controller.upper()}"
+            )
+            disk_p = self.store.vm_disk_path(cfg)
+            oc_ok = self.store.opencore_path(cfg.name).is_file()
+            ovmf_ok = self.store.ovmf_code_path(cfg.name).is_file()
+            inst_note = (
+                f" | Installer: {Path(cfg.installer_path).name}"
+                if cfg.installer_path and Path(cfg.installer_path).is_file()
+                else ""
+            )
+            self.lbl_disk.setText(
+                f"{cfg.disk_gb} GB ({cfg.disk_format}) • {disk_p.name}={'ok' if disk_p.is_file() else 'missing'}, "
+                f"OpenCore={'ok' if oc_ok else 'missing'}, OVMF={'ok' if ovmf_ok else 'missing'}{inst_note}"
+            )
+            self.lbl_ports.setText(f"SSH :{cfg.ssh_port} • QMP :{cfg.qmp_port} • Share :{cfg.share_port}")
+        else:
+            self.classic_engine_pill.setText("Engine: ARM64 TCG")
+            self.classic_engine_pill.setProperty("status", "accent")
+            self.lbl_ecid.setText(cfg.ecid)
+            self.lbl_hw.setText(f"ARM64 vmapple (TCG) • {cfg.cpus} vCPU • {cfg.ram_mb} MB RAM • 24 MHz")
+            disk_exists = self.store.vm_disk_path(cfg).is_file()
+            aux_exists = self.store.aux_path(cfg.name).is_file()
+            inst_s = "Installed" if cfg.installed else "Blank (Needs DFU Restore)"
+            self.lbl_disk.setText(
+                f"{cfg.disk_gb} GB • {inst_s} • disk.img={'ok' if disk_exists else 'missing'}, "
+                f"aux.img={'ok' if aux_exists else 'missing'}"
+            )
+            self.lbl_ports.setText(
+                f"SSH :{cfg.ssh_port} • QMP :{cfg.qmp_port} • USB DFU :{cfg.usb_restore_port}"
+            )
+
+        self.classic_engine_pill.style().unpolish(self.classic_engine_pill)
+        self.classic_engine_pill.style().polish(self.classic_engine_pill)
+
         build_s = f" ({cfg.macos_build})" if cfg.macos_build else ""
         self.lbl_macos.setText(f"macOS {cfg.macos_version}{build_s}")
-        self.lbl_hw.setText(f"{cfg.cpus} vCPU (ARM64 max, sme=off, 24 MHz) • {cfg.ram_mb} MB RAM")
-        disk_exists = self.store.disk_path(cfg.name).is_file()
-        aux_exists = self.store.aux_path(cfg.name).is_file()
-        inst_s = "Installed" if cfg.installed else "Blank (Needs DFU Restore)"
-        self.lbl_disk.setText(
-            f"{cfg.disk_gb} GB • {inst_s} • disk.img={'ok' if disk_exists else 'missing'}, "
-            f"aux.img={'ok' if aux_exists else 'missing'}"
-        )
-        self.lbl_ports.setText(
-            f"SSH :{cfg.ssh_port} • QMP :{cfg.qmp_port} • USB DFU :{cfg.usb_restore_port}"
-        )
 
         self.classic_res_combo.blockSignals(True)
         idx = self.classic_res_combo.findText(cfg.resolution)
@@ -454,13 +559,30 @@ class MainWindow(QMainWindow):
 
     def _update_classic_buttons(self, cfg: VMConfig | None) -> None:
         has_cfg = cfg is not None
+        is_x86 = has_cfg and cfg.arch == "x86_64"
+        is_arm = has_cfg and cfg.arch == "arm64"
         st = self.session.state
-        self.start_vm_btn.setEnabled(has_cfg and st == "stopped")
-        self.boot_dfu_btn.setEnabled(has_cfg and st == "stopped")
-        self.restore_vm_btn.setEnabled(has_cfg and st == "stopped")
-        self.stop_vm_btn.setEnabled(st != "stopped")
+        stopped = st == "stopped"
+
+        self.start_vm_btn.setEnabled(has_cfg and stopped)
+        self.stop_vm_btn.setEnabled(not stopped)
         self.pause_vm_btn.setEnabled(st in ("running", "paused"))
         self.pause_vm_btn.setText("Resume" if st == "paused" else "Pause")
+        self.settings_btn.setEnabled(has_cfg and stopped)
+        self.copy_cmd_btn.setEnabled(has_cfg)
+
+        self.x86_installer_btn.setVisible(is_x86)
+        self.eject_inst_btn.setVisible(is_x86)
+        self.rebuild_oc_btn.setVisible(is_x86)
+        self.x86_installer_btn.setEnabled(is_x86 and stopped)
+        has_inst = bool(is_x86 and cfg is not None and cfg.installer_path)
+        self.eject_inst_btn.setEnabled(is_x86 and stopped and has_inst)
+        self.rebuild_oc_btn.setEnabled(is_x86 and stopped)
+
+        self.boot_dfu_btn.setVisible(not has_cfg or is_arm)
+        self.restore_vm_btn.setVisible(not has_cfg or is_arm)
+        self.boot_dfu_btn.setEnabled(is_arm and stopped)
+        self.restore_vm_btn.setEnabled(is_arm and stopped)
 
         pill = self.classic_state_pill
         if st == "stopped":
@@ -494,6 +616,28 @@ class MainWindow(QMainWindow):
             return dlg.created_config
         return None
 
+    def open_settings_dialog(self) -> VMConfig | None:
+        cfg = self.selected_vm()
+        if cfg is None or self.session.is_running:
+            return None
+        dlg = VmSettingsDialog(cfg=cfg, store=self.store, parent=self)
+        if dlg.exec() and dlg.updated_cfg is not None:
+            self.reload_vm_list(select_name=dlg.updated_cfg.name)
+            return dlg.updated_cfg
+        return None
+
+    def copy_qemu_cmd(self) -> str:
+        cfg = self.selected_vm()
+        if cfg is None:
+            return ""
+        cmd = build_normal_boot_cmd(cfg=cfg, store=self.store, paths=self.paths)
+        line = " ".join(shlex.quote(arg) if " " in arg else arg for arg in cmd)
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(line)
+        self.console_panel.append_debug(f"[cmd] {line}")
+        return line
+
     def delete_selected_vm(self) -> None:
         cfg = self.selected_vm()
         if cfg is None or self.session.is_running:
@@ -501,7 +645,7 @@ class MainWindow(QMainWindow):
         reply = QMessageBox.question(
             self,
             "Delete VM",
-            f"Delete VM '{cfg.name}' and its disk.img / aux.img?\nThis cannot be undone.",
+            f"Delete VM '{cfg.name}' and all of its disk/firmware images?\nThis cannot be undone.",
         )
         if reply == QMessageBox.StandardButton.Yes:
             self.store.delete(cfg.name)
@@ -514,10 +658,20 @@ class MainWindow(QMainWindow):
         extra_args: list[str] | None = None,
     ) -> None:
         cfg = self.selected_vm()
-        if cfg is None:
+        if cfg is None or self.session.is_running:
             return
-        if self.session.is_running:
-            return
+        if cfg.arch == "x86_64":
+            oc_ok = self.store.opencore_path(cfg.name).is_file()
+            code_ok = self.store.ovmf_code_path(cfg.name).is_file()
+            vars_ok = self.store.ovmf_vars_path(cfg.name).is_file()
+            if not (oc_ok and code_ok and vars_ok):
+                QMessageBox.warning(
+                    self,
+                    "OpenCore / OVMF Missing",
+                    "OpenCore or OVMF firmware files have not been generated for this VM yet.\n"
+                    "Click 'Rebuild OpenCore' (or 'Attach / Download Recovery...') first.",
+                )
+                return
         try:
             self.session.start_vm(
                 cfg=cfg,
@@ -528,7 +682,7 @@ class MainWindow(QMainWindow):
                 extra_args=extra_args,
             )
             mode_name = "DFU Restore Mode" if dfu else ("WSM Subsystem" if cfg.mode == "wsm" else "Classic VM")
-            self.console_panel.append_debug(f"[gui] Started '{cfg.name}' in {mode_name}")
+            self.console_panel.append_debug(f"[gui] Started '{cfg.name}' ({cfg.arch}) in {mode_name}")
         except Exception as exc:
             QMessageBox.critical(self, "Start Failed", str(exc))
 
@@ -540,6 +694,123 @@ class MainWindow(QMainWindow):
             self.session.resume()
         elif self.session.state == "running":
             self.session.pause()
+
+    def attach_or_download_x86_recovery(self) -> None:
+        cfg = self.selected_vm()
+        if cfg is None or cfg.arch != "x86_64" or self.session.is_running:
+            return
+        choices = [
+            "Browse Local .dmg / .img Installer...",
+            "Download macOS Tahoe 26 Online Recovery (~1 GB)",
+            "Download macOS Sequoia 15 Online Recovery (~1 GB)",
+            "Download macOS Sonoma 14 Online Recovery (~1 GB)",
+            "Download macOS Ventura 13 Online Recovery (~1 GB)",
+        ]
+        choice, ok = QInputDialog.getItem(
+            self,
+            f"Attach macOS Installer to '{cfg.name}'",
+            "Choose local installer media or download official Apple Recovery:",
+            choices,
+            0,
+            False,
+        )
+        if not ok or not choice:
+            return
+
+        local_path: Path | None = None
+        slug = "tahoe"
+        dl = False
+        if choice.startswith("Browse"):
+            fname, _ = QFileDialog.getOpenFileName(
+                self,
+                "Select macOS Installer (.dmg or .img)",
+                str(self.paths.installers_dir),
+                "macOS Installers (*.dmg *.img *.iso);;All Files (*)",
+            )
+            if not fname:
+                return
+            local_path = Path(fname)
+        else:
+            dl = True
+            for key in ("tahoe", "sequoia", "sonoma", "ventura"):
+                if key in choice.lower():
+                    slug = key
+                    break
+
+        self._run_x86_worker(
+            X86SetupWorker(
+                cfg=cfg,
+                store=self.store,
+                version_slug=slug,
+                download_installer=dl,
+                offline_installer=False,
+                local_installer_path=local_path,
+                show_picker=True,
+                force_rebuild_firmware=False,
+                paths=self.paths,
+                parent=self,
+            ),
+            success_msg=f"Installer ready and attached to '{cfg.name}'.",
+        )
+
+    def eject_x86_installer(self) -> None:
+        cfg = self.selected_vm()
+        if cfg is None or cfg.arch != "x86_64" or self.session.is_running:
+            return
+        cfg.installer_path = ""
+        self.store.save(cfg)
+        self.reload_vm_list(select_name=cfg.name)
+        self.console_panel.append_debug(f"[x86] Ejected installer media from '{cfg.name}'.")
+
+    def rebuild_x86_opencore(self) -> None:
+        cfg = self.selected_vm()
+        if cfg is None or cfg.arch != "x86_64" or self.session.is_running:
+            return
+        self._run_x86_worker(
+            X86SetupWorker(
+                cfg=cfg,
+                store=self.store,
+                download_installer=False,
+                force_rebuild_firmware=True,
+                paths=self.paths,
+                parent=self,
+            ),
+            success_msg=f"OpenCore & OVMF rebuilt for '{cfg.name}'.",
+        )
+
+    def _run_x86_worker(self, worker: X86SetupWorker, success_msg: str) -> None:
+        self.inline_progress.setVisible(True)
+        self.inline_progress.setValue(0)
+        self.x86_installer_btn.setEnabled(False)
+        self.rebuild_oc_btn.setEnabled(False)
+        self.start_vm_btn.setEnabled(False)
+        self._x86_worker = worker
+        worker.progress.connect(
+            lambda stage, pct, msg: (
+                self.inline_progress.setValue(int(pct)),
+                self.console_panel.append_debug(f"[{stage}] {msg}"),
+            )
+        )
+        worker.log_line.connect(
+            lambda s, l: (
+                self.console_panel.append_serial(l)
+                if s == "serial"
+                else self.console_panel.append_debug(l)
+            )
+        )
+        worker.finished_ok.connect(lambda c: self._on_x86_worker_ok(c, success_msg))
+        worker.failed.connect(self._on_x86_worker_err)
+        worker.start()
+
+    def _on_x86_worker_ok(self, cfg: VMConfig, msg: str) -> None:
+        self.inline_progress.setVisible(False)
+        self.reload_vm_list(select_name=cfg.name)
+        QMessageBox.information(self, "x86_64 Setup Complete", msg)
+
+    def _on_x86_worker_err(self, err: str) -> None:
+        self.inline_progress.setVisible(False)
+        self._update_classic_buttons(self.selected_vm())
+        QMessageBox.critical(self, "x86_64 Setup Failed", err)
 
     def restore_selected_vm(self) -> None:
         cfg = self.selected_vm()
@@ -605,9 +876,10 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(3500, lambda: self.wsm_panel.launch_app_by_name(app_name))
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self._restore_worker is not None and self._restore_worker.isRunning():
-            self._restore_worker.cancel()
-            self._restore_worker.wait(2000)
+        for worker in (self._restore_worker, self._x86_worker):
+            if worker is not None and worker.isRunning():
+                worker.cancel()
+                worker.wait(2000)
         self.wsm_panel.shutdown_services()
         self.session.stop_vm()
         if self._tray is not None:

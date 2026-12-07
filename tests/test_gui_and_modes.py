@@ -106,6 +106,7 @@ class TestMilestone3DualModeGUI(unittest.TestCase):
             parent=self.win,
             auto_fetch_catalog=False,
         )
+        wiz.set_engine("arm64")
         wiz.name_edit.setText("QmpConsoleVM")
         wiz.disk_spin.setRange(1, 512)
         wiz.disk_spin.setValue(1)

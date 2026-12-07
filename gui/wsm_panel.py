@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from vm_manager.config import HostPaths, VMConfig, VMStore
-from vm_manager.runner import VVFAT_MAX_BYTES, dir_size_within_limit
+from vm_manager.runner import VVFAT_MAX_BYTES, dir_size_within_limit, resolve_x86_accel
 from vm_manager.wsm_bridge import (
     GuestSshBridge,
     HostFolderHttpServer,
@@ -93,6 +93,10 @@ class WsmSubsystemPanel(QWidget):
         rt_title = QLabel("WSM Integrated Runtime")
         rt_title.setObjectName("SectionTitle")
         rt_hdr.addWidget(rt_title)
+
+        self.engine_pill = QLabel("Engine: ...")
+        self.engine_pill.setProperty("status", "accent")
+        rt_hdr.addWidget(self.engine_pill)
 
         self.rt_status_pill = QLabel("Subsystem Stopped")
         self.rt_status_pill.setProperty("status", "warn")
@@ -284,7 +288,17 @@ class WsmSubsystemPanel(QWidget):
 
         if cfg is None:
             self.app_list.clear()
+            self.engine_pill.setText("No VM Selected")
+            self._set_pill_style(self.engine_pill, "warn")
             return
+
+        if cfg.arch == "x86_64":
+            eff = resolve_x86_accel(cfg)
+            self.engine_pill.setText(f"Engine: x86_64 {eff.upper()}")
+            self._set_pill_style(self.engine_pill, "ok" if eff == "whpx" else "accent")
+        else:
+            self.engine_pill.setText("Engine: ARM64 TCG")
+            self._set_pill_style(self.engine_pill, "accent")
 
         # Block signals while populating UI
         for w in (self.headless_chk, self.vvfat_chk, self.clip_chk, self.idle_spin):

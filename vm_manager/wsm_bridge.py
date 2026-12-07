@@ -10,10 +10,11 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import urllib.parse
 
-from .config import PROJECT_ROOT
+from .config import PROJECT_ROOT, is_frozen
 
 
 DEFAULT_SSH_EXE = Path(r"C:\Windows\System32\OpenSSH\ssh.exe")
@@ -301,14 +302,21 @@ def create_windows_app_shortcut(
     safe_vm = "".join(c if c.isalnum() or c in " -_." else "_" for c in vm_name).strip()
     shortcut_path = dest_dir / f"macOS - {safe_app} ({safe_vm}).bat"
 
-    pythonw = proj / ".venv" / "Scripts" / "pythonw.exe"
-    if not pythonw.exists():
-        pythonw = proj / ".venv" / "Scripts" / "python.exe"
+    if is_frozen():
+        exe = Path(sys.executable).resolve()
+        script = (
+            "@echo off\r\n"
+            f'start "" "{exe}" --launch-vm "{vm_name}" --launch-app "{app_name}"\r\n'
+        )
+    else:
+        pythonw = proj / ".venv" / "Scripts" / "pythonw.exe"
+        if not pythonw.exists():
+            pythonw = proj / ".venv" / "Scripts" / "python.exe"
 
-    script = (
-        "@echo off\r\n"
-        f'cd /d "{proj}"\r\n'
-        f'start "" "{pythonw}" -m gui --launch-vm "{vm_name}" --launch-app "{app_name}"\r\n'
-    )
+        script = (
+            "@echo off\r\n"
+            f'cd /d "{proj}"\r\n'
+            f'start "" "{pythonw}" -m gui --launch-vm "{vm_name}" --launch-app "{app_name}"\r\n'
+        )
     shortcut_path.write_text(script, encoding="utf-8")
     return shortcut_path

@@ -1,4 +1,4 @@
-"""Qt background workers and session controllers for QEMU, QMP, DFU Restore, and WSM bridges."""
+"""Qt background workers and session controllers for dual-engine QEMU, QMP, DFU, Recovery, and WSM."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from PySide6.QtGui import QGuiApplication
 
 from vm_manager.config import HostPaths, VMConfig, VMStore
 from vm_manager.dfu_restore import RestoreProgress, run_mac_free_restore
+from vm_manager.disks import create_disk_image
 from vm_manager.ipsw import IpswRelease, fetch_ipsw_catalog
 from vm_manager.runner import (
     QemuProcess,
@@ -21,6 +22,12 @@ from vm_manager.runner import (
     build_normal_boot_cmd,
 )
 from vm_manager.wsm_bridge import GuestSshBridge
+from vm_manager.x86_boot import (
+    download_x86_installer,
+    ensure_x86_firmware,
+    list_x86_macos_versions,
+    prepare_installer_media,
+)
 
 
 class CatalogFetchWorker(QThread):
@@ -37,8 +44,22 @@ class CatalogFetchWorker(QThread):
         self.loaded.emit(releases)
 
 
+class X86VersionsWorker(QThread):
+    """Fetches supported x86_64 macOS Recovery releases via reims-util asynchronously."""
+
+    loaded = Signal(list)
+
+    def __init__(self, paths: HostPaths | None = None, parent: QObject | None = None):
+        super().__init__(parent)
+        self.paths = paths or HostPaths()
+
+    def run(self) -> None:
+        versions = list_x86_macos_versions(paths=self.paths)
+        self.loaded.emit(versions)
+
+
 class DfuRestoreWorker(QThread):
-    """Runs the full Mac-free download + TSS + DFU restore pipeline in the background."""
+    """Runs the full Mac-free download + TSS + DFU restore pipeline in the background (ARM64)."""
 
     progress = Signal(str, float, str)  # stage, percent, message
     log_line = Signal(str, str)         # stream, line
@@ -78,6 +99,100 @@ class DfuRestoreWorker(QThread):
                 cancel_event=self._cancel_event,
             )
             self.finished_ok.emit(updated)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class X86SetupWorker(QThread):
+    """Creates disk, builds OpenCore + OVMF, and optionally downloads/prepares macOS installer."""
+
+    progress = Signal(str, float, str)  # stage, percent, message
+    log_line = Signal(str, str)         # stream, line
+    finished_ok = Signal(object)        # VMConfig
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        cfg: VMConfig,
+        store: VMStore,
+        version_slug: str = "tahoe",
+        download_installer: bool = False,
+        offline_installer: bool = False,
+        local_installer_path: Path | None = None,
+        show_picker: bool = True,
+        force_rebuild_firmware: bool = False,
+        paths: HostPaths | None = None,
+        parent: QObject | None = None,
+    ):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.store = store
+        self.version_slug = version_slug
+        self.download_installer = download_installer
+        self.offline_installer = offline_installer
+        self.local_installer_path = local_installer_path
+        self.show_picker = show_picker
+        self.force_rebuild_firmware = force_rebuild_firmware
+        self.paths = paths or store.paths
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            self.progress.emit("disk", 5.0, f"Preparing {self.cfg.disk_gb} GB {self.cfg.disk_format} disk...")
+            create_disk_image(
+                self.store.vm_disk_path(self.cfg),
+                self.cfg.disk_gb,
+                paths=self.paths,
+                fmt=self.cfg.disk_format,
+            )
+
+            self.progress.emit("opencore", 15.0, "Generating OpenCore & OVMF firmware...")
+            ensure_x86_firmware(
+                cfg=self.cfg,
+                store=self.store,
+                paths=self.paths,
+                show_picker=self.show_picker,
+                force_rebuild=self.force_rebuild_firmware,
+                progress_cb=lambda st, pct, msg: self.progress.emit(st, pct, msg),
+                log_cb=lambda s, l: self.log_line.emit(s, l),
+                cancel_event=self._cancel_event,
+            )
+
+            if self.local_installer_path is not None:
+                raw_inst = prepare_installer_media(
+                    self.local_installer_path,
+                    self.cfg.name,
+                    self.store,
+                    paths=self.paths,
+                    progress_cb=lambda st, pct, msg: self.progress.emit(st, pct, msg),
+                    log_cb=lambda s, l: self.log_line.emit(s, l),
+                )
+                self.cfg.installer_path = str(raw_inst)
+            elif self.download_installer:
+                dl_path = download_x86_installer(
+                    version_slug=self.version_slug,
+                    offline=self.offline_installer,
+                    paths=self.paths,
+                    progress_cb=lambda st, pct, msg: self.progress.emit(st, pct, msg),
+                    log_cb=lambda s, l: self.log_line.emit(s, l),
+                    cancel_event=self._cancel_event,
+                )
+                raw_inst = prepare_installer_media(
+                    dl_path,
+                    self.cfg.name,
+                    self.store,
+                    paths=self.paths,
+                    progress_cb=lambda st, pct, msg: self.progress.emit(st, pct, msg),
+                    log_cb=lambda s, l: self.log_line.emit(s, l),
+                )
+                self.cfg.installer_path = str(raw_inst)
+
+            self.store.save(self.cfg)
+            self.progress.emit("done", 100.0, f"VM '{self.cfg.name}' ready.")
+            self.finished_ok.emit(self.cfg)
         except Exception as exc:
             self.failed.emit(str(exc))
 

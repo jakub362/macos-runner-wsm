@@ -5,6 +5,7 @@
 | **QEMU (`vmapple-tcg-dfu`)** | `https://github.com/steelbrain/qemu-reims-vgpu` (rebased onto upstream QEMU `e9fa1f66f0`) | `steelbrain/reims-vgpu-rebase-2` -> local `vmapple-tcg-dfu` | `010bf82714f00d0f2758671d4a81402a6d94767f` (+ Windows symlink fallback commit) |
 | **Ambrosia Firmware** | `https://github.com/steelbrain/ambrosia` | `main` | `1b924d95f077b6e84f300f40fe1dbd1788772f69` |
 | **reims-vgpu** | `https://github.com/steelbrain/reims-vgpu` | `master` | `818868564e31f9023c074f73840de97542592c91` |
+| **reims-util** | `https://github.com/steelbrain/reims-util` | pinned by `reims-ctl` | `84e5c98ae7fa6b0b68e7be690525dda29697ab34` |
 
 ## Key `vmapple` TCG & macOS 14+ Capabilities Verified in Base Tree
 - `-M vmapple -accel tcg` builds on Windows x86_64 (MSYS2 `CLANG64`) without HVF or `ParavirtualizedGraphics.framework`.

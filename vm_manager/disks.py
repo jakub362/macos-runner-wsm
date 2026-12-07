@@ -126,20 +126,25 @@ def create_disk_image(
     size_gb: int,
     paths: HostPaths | None = None,
     overwrite: bool = False,
+    fmt: str = "raw",
 ) -> Path:
-    """Create a blank raw disk.img using qemu-img.exe."""
+    """Create a blank disk image (`raw` or `qcow2`) using qemu-img.exe."""
     p = paths or HostPaths()
+    if fmt not in ("raw", "qcow2"):
+        raise ValueError(f"Unsupported disk format: {fmt}")
     disk_path.parent.mkdir(parents=True, exist_ok=True)
     if disk_path.exists() and not overwrite:
         return disk_path
     if not p.qemu_img.is_file():
         raise FileNotFoundError(f"qemu-img.exe not found at {p.qemu_img}")
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     subprocess.run(
-        [str(p.qemu_img), "create", "-f", "raw", str(disk_path), f"{size_gb}G"],
+        [str(p.qemu_img), "create", "-f", fmt, str(disk_path), f"{size_gb}G"],
         env=p.child_env(),
         check=True,
         capture_output=True,
         text=True,
+        creationflags=creationflags,
     )
     return disk_path
 

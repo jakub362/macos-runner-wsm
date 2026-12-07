@@ -17,10 +17,15 @@ iBEC*
 # Local VM instances & downloads
 vms/
 downloads/
+installers/
+.cache/
 ipsw_cache/
 
-# Build outputs & third-party clones
+# Build outputs, packaging & third-party clones
 build/
+dist/
+packaging/build/
+*.spec.bak
 qemu/
 third_party/
 
